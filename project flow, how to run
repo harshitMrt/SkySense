@@ -1,1 +1,0 @@
-Flow: sensor_simulator.py → publishes JSON to MQTT → ns3_bridge.py reads NS-3 output + forwards metrics → mqtt_receiver.py measures latency/throughput → app.py subscribes & serves dashboard

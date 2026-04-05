@@ -1,0 +1,8 @@
+mosquitto -v
+python3 sensor.py
+python3 mqtt_receiver.py
+python3 mqtt_sender.py
+python3 ns3_bridge.py
+python3 app.py
+
+run all these commands into different terminal to start the project

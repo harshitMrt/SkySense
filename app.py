@@ -50,6 +50,37 @@ def push_history(key: str, value: float):
     """Shift left, append new value — pure Python."""
     history[key] = history[key][1:] + [value]
 
+# ── Per-node data store ───────────────────────────────────────────────────────
+# Tracks every node seen on skysense/sensors/<node_id>
+# nodes_data[node_id] = { current: {...}, history: {...} }
+nodes_data = {}   # populated dynamically as nodes appear
+
+def _init_node(node_id: str):
+    """Create a blank record for a new node."""
+    nodes_data[node_id] = {
+        "current": {
+            "node_id":   node_id,
+            "aqi":       "—",
+            "pm25":      "—",
+            "co2":       "—",
+            "temp":      "—",
+            "humidity":  "—",
+            "last_seen": "—",
+        },
+        "history": {
+            "aqi":      [NaN] * MAX_HISTORY,
+            "pm25":     [NaN] * MAX_HISTORY,
+            "co2":      [NaN] * MAX_HISTORY,
+            "temp":     [NaN] * MAX_HISTORY,
+            "humidity": [NaN] * MAX_HISTORY,
+        },
+        "alerts": [],
+    }
+
+def push_node_history(node_id: str, key: str, value: float):
+    h = nodes_data[node_id]["history"]
+    h[key] = h[key][1:] + [value]
+
 # ── MQTT callbacks ────────────────────────────────────────────────────────────
 def on_connect(mqtt_client, userdata, flags, reason_code, properties):
     if reason_code == 0:
@@ -59,11 +90,50 @@ def on_connect(mqtt_client, userdata, flags, reason_code, properties):
         print(f"❌ Dashboard MQTT failed: {reason_code}")
 
 def on_message(mqtt_client, userdata, msg):
+    import json as _json, time as _time
     topic = msg.topic
     try:
         val = msg.payload.decode().strip()
     except Exception:
         return
+
+    # ── Per-node messages from sensor_simulator.py ────────────────────────────
+    if topic.startswith("skysense/sensors/"):
+        parts = topic.split("/")
+        if len(parts) == 3:
+            node_id = parts[2]
+            try:
+                data = _json.loads(val)
+            except Exception:
+                return
+            if node_id not in nodes_data:
+                _init_node(node_id)
+            cur = nodes_data[node_id]["current"]
+            cur["node_id"]   = node_id
+            cur["aqi"]       = str(data.get("aqi",      "—"))
+            cur["pm25"]      = f"{float(data.get('pm25', 0)):.1f}"
+            cur["co2"]       = f"{float(data.get('co2', 0)):.0f}"
+            cur["temp"]      = f"{float(data.get('temp', 0)):.1f}"
+            cur["humidity"]  = f"{float(data.get('humidity', 0)):.0f}"
+            cur["last_seen"] = _time.strftime("%H:%M:%S")
+            # history
+            for key in ("aqi", "pm25", "co2", "temp", "humidity"):
+                raw = data.get(key)
+                if raw is not None:
+                    try:
+                        push_node_history(node_id, key, float(raw))
+                    except (ValueError, TypeError):
+                        pass
+            # node-level alerts
+            node_alerts = []
+            try:
+                if int(cur["aqi"])          > LIMITS["aqi"]:  node_alerts.append("🚨 Hazardous AQI")
+                if float(cur["temp"])       > LIMITS["temp"]: node_alerts.append("🔥 High temperature")
+                if float(cur["co2"])        > LIMITS["co2"]:  node_alerts.append("💨 Elevated CO₂")
+            except (ValueError, TypeError):
+                pass
+            nodes_data[node_id]["alerts"] = node_alerts
+        return   # don't fall through to the aggregated-topic handler
 
     try:
         if topic == "skysense/air":
@@ -312,6 +382,7 @@ DASHBOARD_HTML = '''<!DOCTYPE html>
   <a href="/" class="logo"><span class="logo-dot"></span>SKYSENSE OS</a>
   <div class="nav-right">
     <a href="/" class="active">DASHBOARD</a>
+    <a href="/nodes">NODES</a>
     <a href="/research">RESEARCH</a>
     <span class="nav-status"><span class="status-dot"></span>LIVE · MQTT</span>
   </div>
@@ -613,6 +684,7 @@ body { overflow-y: auto; }
   <a href="/" class="logo"><span class="logo-dot"></span>SKYSENSE OS</a>
   <div class="nav-right">
     <a href="/">DASHBOARD</a>
+    <a href="/nodes">NODES</a>
     <a href="/research" class="active">RESEARCH</a>
     <span class="nav-status"><span class="status-dot"></span>LIVE · MQTT</span>
   </div>
@@ -714,10 +786,387 @@ body { overflow-y: auto; }
 </html>
 '''
 
+# ─── NODES PAGE ───────────────────────────────────────────────────────────────
+NODES_HTML = '''<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>SkySense OS · Nodes</title>
+<script src="https://cdn.jsdelivr.net/npm/chart.js@4.4.0/dist/chart.umd.min.js"></script>
+<style>
+''' + CSS_BASE + '''
+body { overflow-y: auto; }
+.page { position: relative; z-index: 1; padding: 20px 24px 60px; }
+
+/* ── PAGE HEADER ── */
+.page-header {
+  display: flex; align-items: flex-end; justify-content: space-between;
+  margin-bottom: 24px; padding-bottom: 20px; border-bottom: 1px solid var(--border);
+}
+.page-title { font-family: 'Syne', sans-serif; font-weight: 800; font-size: 28px; letter-spacing: -.02em; color: var(--text-1); }
+.page-title span { color: var(--cyan); }
+.page-sub { font-family: 'Space Mono', monospace; font-size: 10px; color: var(--text-2); letter-spacing: .1em; margin-top: 6px; }
+.badge { font-family: 'Space Mono', monospace; font-size: 9px; letter-spacing: .12em; padding: 6px 14px; border-radius: 20px; border: 1px solid rgba(34,211,238,.15); color: var(--cyan); background: rgba(34,211,238,.07); }
+
+/* ── NO NODES STATE ── */
+#no-nodes {
+  text-align: center; padding: 80px 20px;
+  font-family: 'Space Mono', monospace; font-size: 11px; color: var(--text-2); letter-spacing: .1em;
+}
+
+/* ── NODES GRID ── */
+#nodes-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(520px, 1fr));
+  gap: 18px;
+}
+
+/* ── SINGLE NODE CARD ── */
+.node-card {
+  background: var(--panel);
+  border: 1px solid var(--border);
+  border-radius: 14px;
+  overflow: hidden;
+  position: relative;
+  transition: border-color .25s;
+}
+.node-card:hover { border-color: rgba(255,255,255,.1); }
+.node-card::before {
+  content: ''; position: absolute; inset: 0; pointer-events: none;
+  background: radial-gradient(ellipse at 0% 0%, rgba(34,211,238,.04), transparent 55%);
+}
+
+/* ── NODE HEADER BAR ── */
+.node-header {
+  display: flex; align-items: center; justify-content: space-between;
+  padding: 14px 20px 12px;
+  border-bottom: 1px solid var(--border);
+}
+.node-id-wrap { display: flex; align-items: center; gap: 10px; }
+.node-dot {
+  width: 8px; height: 8px; border-radius: 50%;
+  background: var(--lime); box-shadow: 0 0 6px var(--lime);
+  animation: blink 1.5s infinite;
+}
+.node-title { font-family: 'Syne', sans-serif; font-weight: 800; font-size: 16px; color: var(--text-1); letter-spacing: -.01em; }
+.node-topic { font-family: 'Space Mono', monospace; font-size: 9px; color: var(--text-2); margin-left: 4px; }
+.node-last-seen { font-family: 'Space Mono', monospace; font-size: 9px; color: var(--text-3); letter-spacing: .08em; }
+
+/* ── METRICS ROW ── */
+.node-metrics {
+  display: grid;
+  grid-template-columns: repeat(5, 1fr);
+  border-bottom: 1px solid var(--border);
+}
+.node-metric {
+  padding: 14px 16px 12px;
+  border-right: 1px solid var(--border);
+}
+.node-metric:last-child { border-right: none; }
+.nm-label {
+  font-family: 'Space Mono', monospace; font-size: 8px; letter-spacing: .14em;
+  color: var(--text-2); text-transform: uppercase; margin-bottom: 6px;
+  display: flex; align-items: center; gap: 6px;
+}
+.nm-label::before { content: ''; width: 2px; height: 9px; border-radius: 1px; }
+.nm-aqi   .nm-label::before { background: var(--lime);   }
+.nm-pm25  .nm-label::before { background: var(--amber);  }
+.nm-temp  .nm-label::before { background: var(--orange); }
+.nm-hum   .nm-label::before { background: var(--cyan);   }
+.nm-co2   .nm-label::before { background: var(--purple); }
+.nm-val {
+  font-family: 'Syne', sans-serif; font-weight: 800; font-size: 22px; line-height: 1;
+  letter-spacing: -.02em;
+}
+.nm-aqi   .nm-val { color: var(--lime);   }
+.nm-pm25  .nm-val { color: var(--amber);  }
+.nm-temp  .nm-val { color: var(--orange); }
+.nm-hum   .nm-val { color: var(--cyan);   }
+.nm-co2   .nm-val { color: var(--purple); }
+.nm-unit { font-family: 'Space Mono', monospace; font-size: 8px; color: var(--text-3); margin-top: 4px; letter-spacing: .08em; }
+
+/* ── CHARTS ROW ── */
+.node-charts {
+  display: grid;
+  grid-template-columns: repeat(5, 1fr);
+  gap: 0;
+  padding: 12px 16px 14px;
+}
+.node-chart-wrap { position: relative; }
+.nc-label {
+  font-family: 'Space Mono', monospace; font-size: 7px; letter-spacing: .14em;
+  color: var(--text-3); text-transform: uppercase; margin-bottom: 4px; text-align: center;
+}
+.nc-canvas { height: 56px; }
+
+/* ── ALERT ROW ── */
+.node-alerts {
+  padding: 0 20px 14px;
+  display: flex; gap: 6px; flex-wrap: wrap;
+}
+.node-alert-pill {
+  display: flex; align-items: center; gap: 6px;
+  background: rgba(248,113,113,.06); border: 1px solid rgba(248,113,113,.22);
+  border-radius: 6px; padding: 6px 12px;
+  font-family: 'Space Mono', monospace; font-size: 8px; color: var(--red);
+  letter-spacing: .08em; animation: pulse 2.2s ease-in-out infinite;
+}
+@keyframes pulse { 0%,100%{opacity:1} 50%{opacity:.35} }
+
+/* ── COMPARISON TABLE ── */
+.compare-section { margin-top: 28px; }
+.compare-title {
+  font-family: 'Space Mono', monospace; font-size: 9px; letter-spacing: .16em;
+  color: var(--text-2); text-transform: uppercase; margin-bottom: 14px;
+}
+.compare-table {
+  width: 100%; border-collapse: collapse;
+  background: var(--panel); border: 1px solid var(--border); border-radius: 12px; overflow: hidden;
+}
+.compare-table th {
+  font-family: 'Space Mono', monospace; font-size: 8px; letter-spacing: .14em;
+  color: var(--text-2); text-transform: uppercase;
+  padding: 10px 16px; border-bottom: 1px solid var(--border);
+  text-align: left; background: var(--panel2);
+}
+.compare-table td {
+  font-family: 'Space Mono', monospace; font-size: 11px; color: var(--text-1);
+  padding: 10px 16px; border-bottom: 1px solid var(--border);
+}
+.compare-table tr:last-child td { border-bottom: none; }
+.compare-table tr:hover td { background: rgba(255,255,255,.015); }
+.td-node { color: var(--cyan); font-weight: 700; }
+.td-aqi  { color: var(--lime); }
+.td-temp { color: var(--orange); }
+.td-hum  { color: var(--cyan); }
+.td-co2  { color: var(--purple); }
+.td-pm25 { color: var(--amber); }
+.td-ts   { color: var(--text-2); font-size: 10px; }
+.status-ok   { color: var(--lime); }
+.status-warn { color: var(--red);  animation: pulse 2.2s infinite; }
+</style>
+</head>
+<body>
+<nav>
+  <a href="/" class="logo"><span class="logo-dot"></span>SKYSENSE OS</a>
+  <div class="nav-right">
+    <a href="/">DASHBOARD</a>
+    <a href="/nodes" class="active">NODES</a>
+    <a href="/research">RESEARCH</a>
+    <span class="nav-status"><span class="status-dot"></span>LIVE · MQTT</span>
+  </div>
+</nav>
+
+<div class="page">
+  <div class="page-header">
+    <div>
+      <div class="page-title">Sensor <span>Nodes</span></div>
+      <div class="page-sub">PER-NODE LIVE TELEMETRY · 20s ROLLING HISTORY</div>
+    </div>
+    <div class="badge" id="node-count-badge">0 NODES ACTIVE</div>
+  </div>
+
+  <div id="no-nodes">⬤ &nbsp;Waiting for node data — make sure sensor_simulator.py is running</div>
+  <div id="nodes-grid"></div>
+
+  <div class="compare-section">
+    <div class="compare-title">All-Node Comparison</div>
+    <table class="compare-table">
+      <thead>
+        <tr>
+          <th>NODE</th>
+          <th>AQI</th>
+          <th>PM2.5 µg/m³</th>
+          <th>TEMP °C</th>
+          <th>HUMIDITY %</th>
+          <th>CO₂ ppm</th>
+          <th>LAST SEEN</th>
+          <th>STATUS</th>
+        </tr>
+      </thead>
+      <tbody id="compare-tbody">
+        <tr><td colspan="8" style="color:var(--text-3);font-size:10px;text-align:center;padding:18px">No nodes yet</td></tr>
+      </tbody>
+    </table>
+  </div>
+</div>
+
+<script>
+// Track Chart.js instances per node per metric
+const nodeCharts = {};   // { nodeId: { aqi: Chart, pm25: Chart, ... } }
+
+const METRICS = [
+  { key: 'aqi',      label: 'AQI',   color: 'var(--lime)',   fill: 'rgba(163,230,53,.1)'  },
+  { key: 'pm25',     label: 'PM2.5', color: 'var(--amber)',  fill: 'rgba(251,191,36,.1)'  },
+  { key: 'temp',     label: 'TEMP',  color: 'var(--orange)', fill: 'rgba(251,146,60,.1)'  },
+  { key: 'humidity', label: 'HUM',   color: 'var(--cyan)',   fill: 'rgba(34,211,238,.08)' },
+  { key: 'co2',      label: 'CO₂',   color: 'var(--purple)', fill: 'rgba(192,132,252,.08)'},
+];
+
+function makeNodeChart(canvasId, color, fill) {
+  const canvas = document.getElementById(canvasId);
+  if (!canvas) return null;
+  return new Chart(canvas, {
+    type: 'line',
+    data: {
+      labels: Array.from({length: 20}, (_, i) => `${20 - i}s`),
+      datasets: [{
+        data: Array(20).fill(NaN),
+        borderColor: color, backgroundColor: fill,
+        fill: true, tension: 0.4, borderWidth: 1.5,
+        pointRadius: 0, pointHoverRadius: 3,
+      }]
+    },
+    options: {
+      responsive: true, maintainAspectRatio: false, animation: false,
+      plugins: { legend: { display: false }, tooltip: { enabled: false } },
+      scales: {
+        x: { display: false },
+        y: {
+          display: false, suggestedMin: 0,
+          grid: { display: false }, border: { display: false }
+        }
+      }
+    }
+  });
+}
+
+function createNodeCard(node) {
+  const nid = node.current.node_id;
+  const card = document.createElement('div');
+  card.className = 'node-card';
+  card.id = `node-card-${nid}`;
+
+  const colorMap = { aqi: 'nm-aqi', pm25: 'nm-pm25', temp: 'nm-temp', humidity: 'nm-hum', co2: 'nm-co2' };
+
+  const metricsHTML = METRICS.map(m => `
+    <div class="node-metric ${colorMap[m.key]}">
+      <div class="nm-label">${m.label}</div>
+      <div class="nm-val" id="nm-${nid}-${m.key}">—</div>
+      <div class="nm-unit">${m.key === 'aqi' ? 'AQI' : m.key === 'pm25' ? 'µg/m³' : m.key === 'temp' ? '°C' : m.key === 'humidity' ? '%RH' : 'ppm'}</div>
+    </div>`).join('');
+
+  const chartsHTML = METRICS.map(m => `
+    <div class="node-chart-wrap">
+      <div class="nc-label">${m.label}</div>
+      <div class="nc-canvas"><canvas id="nc-${nid}-${m.key}"></canvas></div>
+    </div>`).join('');
+
+  card.innerHTML = `
+    <div class="node-header">
+      <div class="node-id-wrap">
+        <div class="node-dot"></div>
+        <span class="node-title">Node ${nid}</span>
+        <span class="node-topic">skysense/sensors/${nid}</span>
+      </div>
+      <span class="node-last-seen" id="nm-${nid}-ts">—</span>
+    </div>
+    <div class="node-metrics">${metricsHTML}</div>
+    <div class="node-charts">${chartsHTML}</div>
+    <div class="node-alerts" id="nalerts-${nid}"></div>`;
+
+  document.getElementById('nodes-grid').appendChild(card);
+
+  // Init charts for this node
+  nodeCharts[nid] = {};
+  METRICS.forEach(m => {
+    nodeCharts[nid][m.key] = makeNodeChart(`nc-${nid}-${m.key}`, m.color, m.fill);
+  });
+}
+
+function updateNodeCard(node) {
+  const nid = node.current.node_id;
+  const c   = node.current;
+  const h   = node.history;
+
+  // Update metric values
+  const vals = { aqi: c.aqi, pm25: c.pm25, temp: c.temp, humidity: c.humidity, co2: c.co2 };
+  METRICS.forEach(m => {
+    const el = document.getElementById(`nm-${nid}-${m.key}`);
+    if (el) el.innerText = vals[m.key] || '—';
+  });
+
+  const tsEl = document.getElementById(`nm-${nid}-ts`);
+  if (tsEl) tsEl.innerText = c.last_seen ? `LAST: ${c.last_seen}` : '—';
+
+  // Update charts
+  METRICS.forEach(m => {
+    const chart = nodeCharts[nid] && nodeCharts[nid][m.key];
+    if (chart && h[m.key]) {
+      chart.data.datasets[0].data = h[m.key].map(v => (v === null || isNaN(v)) ? NaN : v);
+      chart.update('none');
+    }
+  });
+
+  // Alerts
+  const alertBox = document.getElementById(`nalerts-${nid}`);
+  if (alertBox) {
+    alertBox.innerHTML = (node.alerts || []).map(a =>
+      `<div class="node-alert-pill">${a}</div>`).join('');
+  }
+}
+
+function updateCompareTable(nodes) {
+  const tbody = document.getElementById('compare-tbody');
+  if (!nodes || nodes.length === 0) {
+    tbody.innerHTML = `<tr><td colspan="8" style="color:var(--text-3);font-size:10px;text-align:center;padding:18px">No nodes yet</td></tr>`;
+    return;
+  }
+  tbody.innerHTML = nodes.map(node => {
+    const c  = node.current;
+    const ok = (node.alerts || []).length === 0;
+    return `<tr>
+      <td class="td-node">Node ${c.node_id}</td>
+      <td class="td-aqi">${c.aqi}</td>
+      <td class="td-pm25">${c.pm25}</td>
+      <td class="td-temp">${c.temp}</td>
+      <td class="td-hum">${c.humidity}</td>
+      <td class="td-co2">${c.co2}</td>
+      <td class="td-ts">${c.last_seen}</td>
+      <td class="${ok ? 'status-ok' : 'status-warn'}">${ok ? 'OK' : (node.alerts || []).join(', ')}</td>
+    </tr>`;
+  }).join('');
+}
+
+async function updateNodes() {
+  try {
+    const res   = await fetch('/api/nodes');
+    const data  = await res.json();
+    const nodes = data.nodes || [];
+
+    const noNodesEl = document.getElementById('no-nodes');
+    const badge     = document.getElementById('node-count-badge');
+    noNodesEl.style.display = nodes.length === 0 ? 'block' : 'none';
+    badge.innerText = `${nodes.length} NODE${nodes.length !== 1 ? 'S' : ''} ACTIVE`;
+
+    nodes.forEach(node => {
+      const nid = node.current.node_id;
+      if (!document.getElementById(`node-card-${nid}`)) {
+        createNodeCard(node);
+      }
+      updateNodeCard(node);
+    });
+
+    updateCompareTable(nodes);
+  } catch (e) { console.error('Nodes poll failed:', e); }
+}
+
+updateNodes();
+setInterval(updateNodes, 1000);
+</script>
+</body>
+</html>
+'''
+
 # ─── Routes ───────────────────────────────────────────────────────────────────
 @app.route('/')
 def index():
     return render_template_string(DASHBOARD_HTML)
+
+@app.route('/nodes')
+def nodes_page():
+    return render_template_string(NODES_HTML)
 
 @app.route('/research')
 def research():
@@ -733,7 +1182,6 @@ def get_data():
     except (ValueError, TypeError):
         pass
 
-    # Convert NaN to None so JSON serialiser handles it (JSON has no NaN)
     def clean(lst):
         return [None if (v is None or (isinstance(v, float) and math.isnan(v))) else v for v in lst]
 
@@ -742,6 +1190,22 @@ def get_data():
         "history": {k: clean(v) for k, v in history.items()},
         "alerts":  alerts,
     })
+
+@app.route('/api/nodes')
+def get_nodes():
+    """Returns per-node data for the Nodes page."""
+    def clean(lst):
+        return [None if (v is None or (isinstance(v, float) and math.isnan(v))) else v for v in lst]
+
+    result = []
+    for nid in sorted(nodes_data.keys()):
+        node = nodes_data[nid]
+        result.append({
+            "current": node["current"],
+            "history": {k: clean(v) for k, v in node["history"].items()},
+            "alerts":  node["alerts"],
+        })
+    return jsonify({"nodes": result})
 
 if __name__ == '__main__':
     print("🌐 SkySense Dashboard → http://localhost:5001")
